@@ -1,0 +1,77 @@
+name: Build Kernel Surya
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Nama defconfig (kosongkan untuk lihat daftarnya)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pasang alat build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev clang lld llvm python-is-python3 cpio device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Ambil source kernel
+        run: git clone --depth=1 -b rethinking https://github.com/Cilok-LAB/android_kernel_xiaomi_surya.git kernel
+
+      - name: Compile
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+        run: |
+          cd kernel
+          if [ -z "$DEFCONFIG" ]; then
+            echo "Daftar defconfig surya:"
+            (cd arch/arm64/configs && find . -name '*surya*' | sed 's|^\./||')
+            exit 1
+          fi
+          ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+          make $ARGS "$DEFCONFIG"
+          make -j"$(nproc)" $ARGS
+
+      - name: Siapkan paket flash (AnyKernel3)
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          BOOT=kernel/out/arch/arm64/boot
+          if [ -f "$BOOT/Image.gz-dtb" ]; then
+            cp "$BOOT/Image.gz-dtb" ak3/
+          else
+            cp "$BOOT/Image.gz" ak3/
+            if [ -f "$BOOT/dtb" ]; then cp "$BOOT/dtb" ak3/; fi
+          fi
+          if [ -f "$BOOT/dtbo.img" ]; then cp "$BOOT/dtbo.img" ak3/; fi
+          cat > ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3
+          properties() { '
+          kernel.string=Kernel surya build sendiri
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=surya
+          device.name2=karna
+          '; }
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          flash_dtbo;
+          EOF
+
+      - name: Upload hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-surya
+          path: ak3/
