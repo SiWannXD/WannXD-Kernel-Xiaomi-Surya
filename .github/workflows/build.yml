@@ -15,6 +15,11 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    name: Build ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [NoKSU, KSU]
     steps:
       - name: Pasang alat build
         run: |
@@ -40,6 +45,13 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Pasang KernelSU
+        if: ${{ matrix.variant == 'KSU' }}
+        run: |
+          cd kernel
+          curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/ksu-setup.sh "https://raw.githubusercontent.com/MasMasBertelur/KernelSU/refs/heads/main/kernel/setup.sh"
+          bash /tmp/ksu-setup.sh main
+
       - name: Compile
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
@@ -55,6 +67,11 @@ jobs:
           fi
           ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           make $ARGS "$DEFCONFIG"
+          if [ "${{ matrix.variant }}" = "KSU" ]; then
+            scripts/config --file out/.config --enable KSU
+            make $ARGS olddefconfig
+            grep -q '^CONFIG_KSU=y' out/.config || { echo "KernelSU gagal diaktifkan"; exit 1; }
+          fi
           if grep -qE '^CONFIG_KSU=[ym]' out/.config; then TAG=KSU; else TAG=NoKSU; fi
           FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG"
           echo "Nama kernel: $FULL"
@@ -83,7 +100,6 @@ jobs:
           do.cleanup=1
           do.cleanuponabort=0
           device.name1=surya
-          device.name2=karna
           '; }
 
           BLOCK=/dev/block/bootdevice/by-name/boot;
@@ -96,24 +112,64 @@ jobs:
           split_boot;
 
           # bootargs legacy, mengikuti versi Android ROM
-          VER=""
+          if [ ! -f /system/build.prop ] && [ ! -f /system_root/system/build.prop ]; then
+            mount /system 2>/dev/null || mount /system_root 2>/dev/null
+          fi
+          PROP=""
           for P in /system/build.prop /system_root/system/build.prop; do
-            if [ -z "$VER" ] && [ -f "$P" ]; then VER=$(file_getprop "$P" ro.build.version.release); fi
+            if [ -z "$PROP" ] && [ -f "$P" ]; then PROP="$P"; fi
           done
+          VER=""; MIUI=""
+          if [ -n "$PROP" ]; then
+            VER=$(file_getprop "$PROP" ro.build.version.release)
+            MIUI=$(file_getprop "$PROP" ro.miui.ui.version.code)
+            if [ -z "$MIUI" ]; then MIUI=$(file_getprop "$PROP" ro.mi.os.version.code); fi
+          fi
           VER=${VER%%.*}
+
+          ui_print " "
           if [ -n "$VER" ]; then
             EBPF=0; TS=0
-            if [ "$VER" -lt 15 ]; then EBPF=1; fi
-            if [ "$VER" -lt 13 ]; then TS=1; fi
+            if [ "$VER" -lt 15 ] || [ -n "$MIUI" ]; then EBPF=1; fi
+            if [ "$VER" -lt 13 ] || [ -n "$MIUI" ]; then TS=1; fi
+            ui_print "Android $VER terdeteksi"
+            if [ "$EBPF" = 1 ]; then ui_print "Enabling legacy eBPF bootarg..."; else ui_print "Disabling legacy eBPF bootarg..."; fi
             patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=$EBPF
+            if [ "$TS" = 1 ]; then ui_print "Enabling legacy timestamp bootarg..."; else ui_print "Disabling legacy timestamp bootarg..."; fi
             patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=$TS
           else
             ui_print "Versi Android tidak terbaca, bootargs tidak diubah"
           fi
 
+          # dtb/dtbo: ROM MIUI/HyperOS tetap memakai miliknya sendiri
+          ui_print " "
+          if [ -z "$VER" ] || [ -n "$MIUI" ]; then
+            if [ -n "$MIUI" ]; then
+              ui_print "ROM MIUI/HyperOS terdeteksi"
+            else
+              ui_print "Jenis ROM tidak diketahui"
+            fi
+            ui_print "Memakai dtb/dtbo bawaan ROM"
+            rm -f dtb.img dtbo.img
+          else
+            ui_print "ROM AOSP terdeteksi"
+            ui_print "Memakai dtb/dtbo dari kernel"
+          fi
+
+          ui_print "Memasang boot..."
           flash_boot;
-          flash_generic dtbo;
+          if [ -f dtbo.img ]; then
+            ui_print "Memasang dtbo..."
+            flash_generic dtbo;
+          fi
           EOF
+          cat > ak3/banner <<'BANNER'
+             ______   _ __
+            / __/ /  (_) /  __ ____ _____ _
+           _\ \/ _ \/ / _ \/ // / // / _ `/
+          /___/_//_/_/_.__/\_,_/\_, /\_,_/
+                               /___/
+          BANNER
           sed -i "s|^kernel.string=.*|kernel.string=$FULL|" ak3/anykernel.sh
 
       - name: Upload hasil
