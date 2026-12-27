@@ -10,11 +10,7 @@ on:
       nama:
         description: "Nama kernel (tanpa spasi)"
         required: true
-        default: "Wann-Kernel"
-      versi:
-        description: "Versi buatanmu (tanpa spasi)"
-        required: true
-        default: "v1.0"
+        default: "Shibuya-Surya"
 
 jobs:
   build:
@@ -48,7 +44,6 @@ jobs:
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
           NAMA: ${{ inputs.nama }}
-          VERSI: ${{ inputs.versi }}
           KBUILD_BUILD_USER: WannXDdd
           KBUILD_BUILD_HOST: github
         run: |
@@ -60,12 +55,13 @@ jobs:
           fi
           ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           make $ARGS "$DEFCONFIG"
-          make -j"$(nproc)" $ARGS KERNELRELEASE="4.14.357-$NAMA-$VERSI"
+          if grep -qE '^CONFIG_KSU=[ym]' out/.config; then TAG=KSU; else TAG=NoKSU; fi
+          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG"
+          echo "Nama kernel: $FULL"
+          echo "FULL=$FULL" >> "$GITHUB_ENV"
+          make -j"$(nproc)" $ARGS KERNELRELEASE="4.14.357-$FULL"
 
       - name: Siapkan paket flash (AnyKernel3)
-        env:
-          NAMA: ${{ inputs.nama }}
-          VERSI: ${{ inputs.versi }}
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
           BOOT=kernel/out/arch/arm64/boot
@@ -116,12 +112,12 @@ jobs:
           fi
 
           flash_boot;
-          flash_dtbo;
+          flash_generic dtbo;
           EOF
-          sed -i "s|^kernel.string=.*|kernel.string=$NAMA $VERSI|" ak3/anykernel.sh
+          sed -i "s|^kernel.string=.*|kernel.string=$FULL|" ak3/anykernel.sh
 
       - name: Upload hasil
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.nama }}-${{ inputs.versi }}
+          name: ${{ env.FULL }}
           path: ak3/
