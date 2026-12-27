@@ -1,0 +1,120 @@
+name: Build Kernel Surya
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Nama defconfig (kosongkan untuk lihat daftarnya)"
+        required: false
+        default: "surya_defconfig"
+      nama:
+        description: "Nama kernel (tanpa spasi)"
+        required: true
+        default: "Wann-Kernel"
+      versi:
+        description: "Versi buatanmu (tanpa spasi)"
+        required: true
+        default: "v1.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pasang alat build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev clang lld llvm python-is-python3 cpio device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Pasang AOSP Clang r614150
+        run: |
+          mkdir -p "$HOME/aosp-clang"
+          curl -fSL --retry 3 -o clang.tar.gz "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz"
+          tar -xf clang.tar.gz -C "$HOME/aosp-clang"
+          rm clang.tar.gz
+          "$HOME/aosp-clang/bin/clang" --version
+          echo "$HOME/aosp-clang/bin" >> "$GITHUB_PATH"
+
+      - name: Ambil source kernel
+        run: git clone --depth=1 -b rethinking https://github.com/Cilok-LAB/android_kernel_xiaomi_surya.git kernel
+
+      - name: Compile
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          NAMA: ${{ inputs.nama }}
+          VERSI: ${{ inputs.versi }}
+          KBUILD_BUILD_USER: WannXDdd
+          KBUILD_BUILD_HOST: github
+        run: |
+          cd kernel
+          if [ -z "$DEFCONFIG" ]; then
+            echo "Daftar defconfig surya:"
+            (cd arch/arm64/configs && find . -name '*surya*' | sed 's|^\./||')
+            exit 1
+          fi
+          ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+          make $ARGS "$DEFCONFIG"
+          make -j"$(nproc)" $ARGS KERNELRELEASE="4.14.357-$NAMA-$VERSI"
+
+      - name: Siapkan paket flash (AnyKernel3)
+        env:
+          NAMA: ${{ inputs.nama }}
+          VERSI: ${{ inputs.versi }}
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          BOOT=kernel/out/arch/arm64/boot
+          ls -lh $BOOT
+          cp "$BOOT/Image.gz" ak3/
+          if [ -f "$BOOT/dtb.img" ] && [ -f "$BOOT/dtbo.img" ]; then
+            cp "$BOOT/dtb.img" "$BOOT/dtbo.img" ak3/
+            echo "dtb dan dtbo ikut dipaket"
+          else
+            echo "dtb/dtbo tidak lengkap, hanya kernel yang dipaket"
+          fi
+          cat > ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3
+          properties() { '
+          kernel.string=Kernel surya build sendiri
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=surya
+          device.name2=karna
+          '; }
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+
+          # bootargs legacy, mengikuti versi Android ROM
+          VER=""
+          for P in /system/build.prop /system_root/system/build.prop; do
+            if [ -z "$VER" ] && [ -f "$P" ]; then VER=$(file_getprop "$P" ro.build.version.release); fi
+          done
+          VER=${VER%%.*}
+          if [ -n "$VER" ]; then
+            EBPF=0; TS=0
+            if [ "$VER" -lt 15 ]; then EBPF=1; fi
+            if [ "$VER" -lt 13 ]; then TS=1; fi
+            patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=$EBPF
+            patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=$TS
+          else
+            ui_print "Versi Android tidak terbaca, bootargs tidak diubah"
+          fi
+
+          flash_boot;
+          flash_dtbo;
+          EOF
+          sed -i "s|^kernel.string=.*|kernel.string=$NAMA $VERSI|" ak3/anykernel.sh
+
+      - name: Upload hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.nama }}-${{ inputs.versi }}
+          path: ak3/
