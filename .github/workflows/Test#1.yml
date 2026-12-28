@@ -70,41 +70,89 @@ jobs:
       - name: Pasang SUSFS
         if: ${{ inputs.susfs && matrix.variant == 'KSU' }}
         run: |
-          git clone --depth=1 https://github.com/XiaoMoDian/Susfs_and_Nomount-patch /tmp/susfs-patch
-          git -C /tmp/susfs-patch log -1 --format='Commit patch: %H'
-          APPLY="bash /tmp/susfs-patch/apply.sh --root $PWD/kernel --no-nomount"
-          if $APPLY --check; then
-            $APPLY
-          elif $APPLY --fuzz 2 --check; then
-            echo "Dipasang dengan mode fuzz, perlu dites lebih teliti"
-            $APPLY --fuzz 2
-          else
-            # kumpulkan bagian yang bentrok untuk ditambal manual
-            OUT=/tmp/susfs-rej
-            mkdir -p $OUT
-            PATCH=/tmp/susfs-patch/4.14/kernel-4.14.patch
-            cp "$PATCH" $OUT/
-            cd kernel
-            patch -p1 --forward -F3 --no-backup-if-mismatch < "$PATCH" || true
-            find . -name '*.rej' | while read -r R; do
-              F=${R%.rej}
-              F=${F#./}
-              mkdir -p "$OUT/$(dirname "$F")"
-              cp "$R" "$OUT/$F.rej"
-              git show "HEAD:$F" > "$OUT/$F" || true
-              echo "Bentrok: $F"
-            done
-            exit 1
-          fi
+          # commit patch dikunci, karena tambalan di bawah cocok dengan versi ini
+          git init -q /tmp/susfs-patch
+          git -C /tmp/susfs-patch fetch -q --depth=1 https://github.com/XiaoMoDian/Susfs_and_Nomount-patch e0f338db2117561633792ab63d57cd9f96bcb164
+          git -C /tmp/susfs-patch checkout -q FETCH_HEAD
+          cat > /tmp/fix-susfs.py <<'PY'
+          import os
 
-      - name: Upload bagian bentrok SUSFS
-        if: ${{ failure() && inputs.susfs && matrix.variant == 'KSU' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: susfs-bentrok
-          path: /tmp/susfs-rej/
-          if-no-files-found: ignore
-          retention-days: 1
+          def edit(path, old, new):
+              s = open(path).read()
+              if s.count(old) != 1:
+                  raise SystemExit(f"Titik tambal tidak cocok di {path}: {old!r}")
+              open(path, "w").write(s.replace(old, new))
+
+          p = "fs/stat.c"
+          edit(p, "\tstruct inode *inode = d_backing_inode(path->dentry);\n",
+          """\tstruct inode *inode = d_backing_inode(path->dentry);
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tu32 sus_result_mask = 0;
+          #endif
+          """)
+          edit(p, "\tquery_flags &= KSTAT_QUERY_FLAGS;\n\n\t/* allow the fs",
+          """\tquery_flags &= KSTAT_QUERY_FLAGS;
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tif (susfs_is_current_app_uid()) {
+          \t\tbool is_fuse = false;
+          \t\tif (susfs_is_inode_sus_kstat(inode, &is_fuse))
+          \t\t\tsus_result_mask = is_fuse ? STATX_SUS_KSTAT_FUSE : STATX_SUS_KSTAT;
+          \t}
+          #endif
+
+          \t/* allow the fs""")
+          edit(p, """\tif (inode->i_op->getattr)
+          \t\treturn inode->i_op->getattr(path, stat, request_mask,
+          \t\t\t\t\t    query_flags);
+
+          \tgeneric_fillattr(inode, stat);
+          """, """\tif (inode->i_op->getattr)
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \t{
+          \t\tint err = inode->i_op->getattr(path, stat, request_mask,
+          \t\t\t\t\t    query_flags);
+          \t\tif (!err && sus_result_mask)
+          \t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, sus_result_mask);
+          \t\treturn err;
+          \t}
+          #else
+          \t\treturn inode->i_op->getattr(path, stat, request_mask,
+          \t\t\t\t\t    query_flags);
+          #endif
+
+          \tgeneric_fillattr(inode, stat);
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tif (sus_result_mask)
+          \t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, sus_result_mask);
+          #endif
+          """)
+
+          p = "kernel/sys.c"
+          edit(p, "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n",
+          """#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+          extern struct static_key_false susfs_is_uname_spoof_buffer_set;
+          extern void susfs_spoof_uname(struct new_utsname *tmp);
+          #endif
+          SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+          """)
+          # spoof dipasang sebelum pemalsuan versi untuk eBPF, supaya eBPF tidak tertimpa
+          edit(p, """\tmemcpy(&tmp, utsname(), sizeof(tmp));
+          \tif (!is_legacy_ebpf) {""", """\tmemcpy(&tmp, utsname(), sizeof(tmp));
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+          \tif (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
+          \t\tsusfs_spoof_uname(&tmp);
+          #endif
+          \tif (!is_legacy_ebpf) {""")
+
+          for f in ("fs/stat.c.rej", "kernel/sys.c.rej"):
+              if os.path.exists(f):
+                  os.remove(f)
+          PY
+          cd kernel
+          patch -p1 --forward -F3 --no-backup-if-mismatch < /tmp/susfs-patch/4.14/kernel-4.14.patch || true
+          python3 /tmp/fix-susfs.py
+          SISA=$(find . -name '*.rej')
+          if [ -n "$SISA" ]; then echo "Masih bentrok:"; echo "$SISA"; exit 1; fi
 
       - name: Compile
         env:
