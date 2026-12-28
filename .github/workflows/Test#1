@@ -1,0 +1,256 @@
+name: Build Kernel Surya
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Nama defconfig (kosongkan untuk lihat daftarnya)"
+        required: false
+        default: "surya_defconfig"
+      nama:
+        description: "Nama kernel (tanpa spasi)"
+        required: true
+        default: "Shibuya-Surya"
+      nomount:
+        description: "Pasang NoMount"
+        type: boolean
+        default: true
+      susfs:
+        description: "Pasang SUSFS (hanya varian KSU, eksperimen)"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    name: Build ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [NoKSU, KSU]
+    steps:
+      - name: Pasang alat build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev clang lld llvm python-is-python3 cpio device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Pasang AOSP Clang r614150
+        run: |
+          mkdir -p "$HOME/aosp-clang"
+          curl -fSL --retry 3 -o clang.tar.gz "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz"
+          tar -xf clang.tar.gz -C "$HOME/aosp-clang"
+          rm clang.tar.gz
+          "$HOME/aosp-clang/bin/clang" --version
+          echo "$HOME/aosp-clang/bin" >> "$GITHUB_PATH"
+
+      - name: Ambil source kernel
+        uses: actions/checkout@v4
+        with:
+          repository: SiWannXD/android_kernel_xiaomi-msm-4.14
+          ref: lineage-24.0
+          token: ${{ secrets.GH_PAT }}
+          path: kernel
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Pasang KernelSU
+        if: ${{ matrix.variant == 'KSU' }}
+        run: |
+          cd kernel
+          curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/ksu-setup.sh "https://raw.githubusercontent.com/MasMasBertelur/KernelSU/refs/heads/main/kernel/setup.sh"
+          bash /tmp/ksu-setup.sh main
+
+      - name: Pasang NoMount
+        if: ${{ inputs.nomount }}
+        run: |
+          cd kernel
+          curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/nomount-setup.sh "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh"
+          bash /tmp/nomount-setup.sh master
+
+      - name: Pasang SUSFS
+        if: ${{ inputs.susfs && matrix.variant == 'KSU' }}
+        run: |
+          git clone --depth=1 https://github.com/XiaoMoDian/Susfs_and_Nomount-patch /tmp/susfs-patch
+          git -C /tmp/susfs-patch log -1 --format='Commit patch: %H'
+          bash /tmp/susfs-patch/apply.sh --root "$PWD/kernel" --no-nomount --check
+          bash /tmp/susfs-patch/apply.sh --root "$PWD/kernel" --no-nomount
+
+      - name: Compile
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          NAMA: ${{ inputs.nama }}
+          KBUILD_BUILD_USER: WannXDdd
+          KBUILD_BUILD_HOST: github
+        run: |
+          cd kernel
+          if [ -z "$DEFCONFIG" ]; then
+            echo "Daftar defconfig surya:"
+            (cd arch/arm64/configs && find . -name '*surya*' | sed 's|^\./||')
+            exit 1
+          fi
+          ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+          make $ARGS "$DEFCONFIG"
+          if [ "${{ matrix.variant }}" = "KSU" ]; then
+            scripts/config --file out/.config --enable KSU
+            make $ARGS olddefconfig
+            grep -q '^CONFIG_KSU=y' out/.config || { echo "KernelSU gagal diaktifkan"; exit 1; }
+          fi
+          if [ "${{ inputs.nomount }}" = "true" ]; then
+            scripts/config --file out/.config --enable NOMOUNT
+            make $ARGS olddefconfig
+            echo "Status NoMount di config:"
+            grep -i nomount out/.config || true
+            grep -q '^CONFIG_NOMOUNT=y' out/.config || { echo "NoMount gagal diaktifkan"; exit 1; }
+          fi
+          SUSFS_TAG=""
+          if [ "${{ inputs.susfs }}" = "true" ] && [ "${{ matrix.variant }}" = "KSU" ]; then
+            scripts/config --file out/.config --enable KSU_SUSFS
+            make $ARGS olddefconfig
+            grep -i susfs out/.config || true
+            grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "SUSFS gagal diaktifkan"; exit 1; }
+            SUSFS_TAG="-SUSFS"
+          fi
+          if grep -qE '^CONFIG_KSU=[ym]' out/.config; then TAG=KSU; else TAG=NoKSU; fi
+          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG$SUSFS_TAG"
+          echo "Nama kernel: $FULL"
+          echo "FULL=$FULL" >> "$GITHUB_ENV"
+          make -j"$(nproc)" $ARGS KERNELRELEASE="4.14.357-$FULL"
+
+      - name: Siapkan paket flash (AnyKernel3)
+        run: |
+          git clone --depth=1 -b spotato https://github.com/Michikoextv2/AK3-Surya.git ak3
+          mkdir -p ak3/kernels
+          rm -f ak3/kernels/Image* ak3/kernels/dtb.img ak3/kernels/dtbo.img
+          BOOT=kernel/out/arch/arm64/boot
+          ls -lh $BOOT
+          cp "$BOOT/Image.gz" ak3/kernels/
+          if [ -f "$BOOT/dtb.img" ] && [ -f "$BOOT/dtbo.img" ]; then
+            cp "$BOOT/dtb.img" "$BOOT/dtbo.img" ak3/kernels/
+            echo "dtb dan dtbo ikut dipaket"
+          else
+            echo "dtb/dtbo tidak lengkap, hanya kernel yang dipaket"
+          fi
+          cat > ak3/anykernel.sh <<'EOF'
+          # AnyKernel3 Ramdisk Mod Script
+          # osm0sis @ xda-developers
+
+          ## AnyKernel setup
+          # begin properties
+          properties() { '
+          kernel.string=Shibuya-Surya
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=surya
+          supported.versions=11-17
+          '; } # end properties
+
+          ## AnyKernel file attributes
+          # set permissions / ownership for included ramdisk files
+          boot_attributes() {
+              set_perm_recursive 0 0 755 644 "$ramdisk/*";
+              set_perm_recursive 0 0 750 750 "$ramdisk/init*" "$ramdisk/sbin";
+          }
+
+          # begin build.prop loader
+          load_build_props() {
+              if [ ! -f "/system/build.prop" ] && [ ! -f "/system_root/system/build.prop" ]; then
+                  mount /system 2>/dev/null || mount /system_root 2>/dev/null
+              fi
+
+              if [ -f "/system/build.prop" ]; then
+                  SYSTEM_BUILD_PROP="/system/build.prop"
+              elif [ -f "/system_root/system/build.prop" ]; then
+                  SYSTEM_BUILD_PROP="/system_root/system/build.prop"
+              fi
+
+              if [ -n "$SYSTEM_BUILD_PROP" ]; then
+                  PROP_MIUI=$(file_getprop "$SYSTEM_BUILD_PROP" ro.miui.ui.version.code)
+                  if [ -z "$ANDROID_VERSION" ]; then
+                      ANDROID_VERSION=$(file_getprop "$SYSTEM_BUILD_PROP" ro.build.version.release)
+                  fi
+              fi
+              ANDROID_VERSION=${ANDROID_VERSION%%.*}
+          } # end build.prop loader
+
+          # begin legacy bootargs patch
+          patch_legacy_bootargs() {
+              ui_print " "
+
+              if [ -n "$PROP_MIUI" ]; then
+                  ui_print "MIUI $PROP_MIUI detected, defaulting to legacy bootargs"
+                  patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=1
+                  patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=1
+                  return
+              fi
+
+              if [ -z "$ANDROID_VERSION" ]; then
+                  ui_print "Android version not detected, bootargs unchanged"
+                  return
+              fi
+
+              if [ "$ANDROID_VERSION" -lt 15 ]; then
+                  ui_print "Enabling legacy eBPF bootarg..."
+                  patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=1
+              else
+                  ui_print "Disabling legacy eBPF bootarg..."
+                  patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=0
+              fi
+
+              if [ "$ANDROID_VERSION" -lt 13 ]; then
+                  ui_print "Enabling legacy timestamp bootarg..."
+                  patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=1
+              else
+                  ui_print "Disabling legacy timestamp bootarg..."
+                  patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=0
+              fi
+          } # end legacy bootargs patch
+
+          # Android version strings
+          if [ -f "$AKHOME/android_ver" ]; then
+              ANDROID_VERSION=$(cat "$AKHOME/android_ver")
+          fi
+
+          # shell variables
+          block="/dev/block/bootdevice/by-name/boot";
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          ## AnyKernel methods (DO NOT CHANGE)
+          # import patching functions/variables - see for reference
+          . tools/ak3-core.sh;
+
+          # Apply Image & dts
+          [ -f kernels/dtb.img ] && mv kernels/dtb.img dtb.img
+          [ -f kernels/dtbo.img ] && mv kernels/dtbo.img dtbo.img
+          mv kernels/Image.gz Image.gz;
+
+          ## AnyKernel install
+          dump_boot;
+          load_build_props;
+          patch_legacy_bootargs;
+          # MIUI tetap memakai dtb/dtbo miliknya sendiri
+          if [ -n "$PROP_MIUI" ]; then
+              ui_print "MIUI: keeping ROM dtb/dtbo"
+              rm -f dtb.img dtbo.img
+          fi
+          write_boot;
+          ## end install
+          EOF
+          cat > ak3/banner <<'BANNER'
+             ______   _ __
+            / __/ /  (_) /  __ ____ _____ _
+           _\ \/ _ \/ / _ \/ // / // / _ `/
+          /___/_//_/_/_.__/\_,_/\_, /\_,_/
+                               /___/
+          BANNER
+          sed -i "s|^kernel.string=.*|kernel.string=$FULL|" ak3/anykernel.sh
+
+      - name: Upload hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.FULL }}
+          path: ak3/
