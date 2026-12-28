@@ -72,8 +72,39 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/XiaoMoDian/Susfs_and_Nomount-patch /tmp/susfs-patch
           git -C /tmp/susfs-patch log -1 --format='Commit patch: %H'
-          bash /tmp/susfs-patch/apply.sh --root "$PWD/kernel" --no-nomount --check
-          bash /tmp/susfs-patch/apply.sh --root "$PWD/kernel" --no-nomount
+          APPLY="bash /tmp/susfs-patch/apply.sh --root $PWD/kernel --no-nomount"
+          if $APPLY --check; then
+            $APPLY
+          elif $APPLY --fuzz 2 --check; then
+            echo "Dipasang dengan mode fuzz, perlu dites lebih teliti"
+            $APPLY --fuzz 2
+          else
+            # kumpulkan bagian yang bentrok untuk ditambal manual
+            OUT=/tmp/susfs-rej
+            mkdir -p $OUT
+            PATCH=/tmp/susfs-patch/4.14/kernel-4.14.patch
+            cp "$PATCH" $OUT/
+            cd kernel
+            patch -p1 --forward -F3 --no-backup-if-mismatch < "$PATCH" || true
+            find . -name '*.rej' | while read -r R; do
+              F=${R%.rej}
+              F=${F#./}
+              mkdir -p "$OUT/$(dirname "$F")"
+              cp "$R" "$OUT/$F.rej"
+              git show "HEAD:$F" > "$OUT/$F" || true
+              echo "Bentrok: $F"
+            done
+            exit 1
+          fi
+
+      - name: Upload bagian bentrok SUSFS
+        if: ${{ failure() && inputs.susfs && matrix.variant == 'KSU' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: susfs-bentrok
+          path: /tmp/susfs-rej/
+          if-no-files-found: ignore
+          retention-days: 1
 
       - name: Compile
         env:
