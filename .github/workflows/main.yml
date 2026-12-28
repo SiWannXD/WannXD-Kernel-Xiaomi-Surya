@@ -1,4 +1,4 @@
-name: Build Kernel Surya
+name: Test Build 2
 
 on:
   workflow_dispatch:
@@ -52,6 +52,100 @@ jobs:
           curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/ksu-setup.sh "https://raw.githubusercontent.com/MasMasBertelur/KernelSU/refs/heads/main/kernel/setup.sh"
           bash /tmp/ksu-setup.sh main
 
+      - name: Pasang NoMount
+        if: ${{ matrix.variant == 'KSU' }}
+        run: |
+          cd kernel
+          curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/nomount-setup.sh "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh"
+          bash /tmp/nomount-setup.sh master
+
+      - name: Pasang SUSFS
+        if: ${{ matrix.variant == 'KSU' }}
+        run: |
+          # commit patch dikunci, karena tambalan di bawah cocok dengan versi ini
+          git init -q /tmp/susfs-patch
+          git -C /tmp/susfs-patch fetch -q --depth=1 https://github.com/XiaoMoDian/Susfs_and_Nomount-patch e0f338db2117561633792ab63d57cd9f96bcb164
+          git -C /tmp/susfs-patch checkout -q FETCH_HEAD
+          cat > /tmp/fix-susfs.py <<'PY'
+          import os
+
+          def edit(path, old, new):
+              s = open(path).read()
+              if s.count(old) != 1:
+                  raise SystemExit(f"Titik tambal tidak cocok di {path}: {old!r}")
+              open(path, "w").write(s.replace(old, new))
+
+          p = "fs/stat.c"
+          edit(p, "\tstruct inode *inode = d_backing_inode(path->dentry);\n",
+          """\tstruct inode *inode = d_backing_inode(path->dentry);
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tu32 sus_result_mask = 0;
+          #endif
+          """)
+          edit(p, "\tquery_flags &= KSTAT_QUERY_FLAGS;\n\n\t/* allow the fs",
+          """\tquery_flags &= KSTAT_QUERY_FLAGS;
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tif (susfs_is_current_app_uid()) {
+          \t\tbool is_fuse = false;
+          \t\tif (susfs_is_inode_sus_kstat(inode, &is_fuse))
+          \t\t\tsus_result_mask = is_fuse ? STATX_SUS_KSTAT_FUSE : STATX_SUS_KSTAT;
+          \t}
+          #endif
+
+          \t/* allow the fs""")
+          edit(p, """\tif (inode->i_op->getattr)
+          \t\treturn inode->i_op->getattr(path, stat, request_mask,
+          \t\t\t\t\t    query_flags);
+
+          \tgeneric_fillattr(inode, stat);
+          """, """\tif (inode->i_op->getattr)
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \t{
+          \t\tint err = inode->i_op->getattr(path, stat, request_mask,
+          \t\t\t\t\t    query_flags);
+          \t\tif (!err && sus_result_mask)
+          \t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, sus_result_mask);
+          \t\treturn err;
+          \t}
+          #else
+          \t\treturn inode->i_op->getattr(path, stat, request_mask,
+          \t\t\t\t\t    query_flags);
+          #endif
+
+          \tgeneric_fillattr(inode, stat);
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tif (sus_result_mask)
+          \t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, sus_result_mask);
+          #endif
+          """)
+
+          p = "kernel/sys.c"
+          edit(p, "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n",
+          """#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+          extern struct static_key_false susfs_is_uname_spoof_buffer_set;
+          extern void susfs_spoof_uname(struct new_utsname *tmp);
+          #endif
+          SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+          """)
+          # spoof dipasang sebelum pemalsuan versi untuk eBPF, supaya eBPF tidak tertimpa
+          edit(p, """\tmemcpy(&tmp, utsname(), sizeof(tmp));
+          \tif (!is_legacy_ebpf) {""", """\tmemcpy(&tmp, utsname(), sizeof(tmp));
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+          \tif (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
+          \t\tsusfs_spoof_uname(&tmp);
+          #endif
+          \tif (!is_legacy_ebpf) {""")
+
+          for f in ("fs/stat.c.rej", "kernel/sys.c.rej"):
+              if os.path.exists(f):
+                  os.remove(f)
+          PY
+          cd kernel
+          patch -p1 --forward -F3 --no-backup-if-mismatch < /tmp/susfs-patch/4.14/kernel-4.14.patch || true
+          python3 /tmp/fix-susfs.py
+          SISA=$(find . -name '*.rej')
+          if [ -n "$SISA" ]; then echo "Masih bentrok:"; echo "$SISA"; exit 1; fi
+
       - name: Compile
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
@@ -67,70 +161,157 @@ jobs:
           fi
           ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           make $ARGS "$DEFCONFIG"
+          SUSFS_TAG=""
           if [ "${{ matrix.variant }}" = "KSU" ]; then
             scripts/config --file out/.config --enable KSU
+            scripts/config --file out/.config --enable NOMOUNT
+            scripts/config --file out/.config --enable KSU_SUSFS
             make $ARGS olddefconfig
             grep -q '^CONFIG_KSU=y' out/.config || { echo "KernelSU gagal diaktifkan"; exit 1; }
+            grep -q '^CONFIG_NOMOUNT=y' out/.config || { echo "NoMount gagal diaktifkan"; exit 1; }
+            grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "SUSFS gagal diaktifkan"; exit 1; }
+            SUSFS_TAG="-SUSFS"
           fi
           if grep -qE '^CONFIG_KSU=[ym]' out/.config; then TAG=KSU; else TAG=NoKSU; fi
-          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG"
+          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG$SUSFS_TAG-$(git rev-parse --short=8 HEAD)"
           echo "Nama kernel: $FULL"
           echo "FULL=$FULL" >> "$GITHUB_ENV"
           make -j"$(nproc)" $ARGS KERNELRELEASE="4.14.357-$FULL"
 
       - name: Siapkan paket flash (AnyKernel3)
         run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          git clone --depth=1 -b spotato https://github.com/Michikoextv2/AK3-Surya.git ak3
+          mkdir -p ak3/kernels
+          rm -f ak3/kernels/Image* ak3/kernels/dtb.img ak3/kernels/dtbo.img
           BOOT=kernel/out/arch/arm64/boot
           ls -lh $BOOT
-          cp "$BOOT/Image.gz" ak3/
+          cp "$BOOT/Image.gz" ak3/kernels/
           if [ -f "$BOOT/dtb.img" ] && [ -f "$BOOT/dtbo.img" ]; then
-            cp "$BOOT/dtb.img" "$BOOT/dtbo.img" ak3/
+            cp "$BOOT/dtb.img" "$BOOT/dtbo.img" ak3/kernels/
             echo "dtb dan dtbo ikut dipaket"
           else
             echo "dtb/dtbo tidak lengkap, hanya kernel yang dipaket"
           fi
           cat > ak3/anykernel.sh <<'EOF'
-          ### AnyKernel3
+          # AnyKernel3 Ramdisk Mod Script
+          # osm0sis @ xda-developers
+
+          ## AnyKernel setup
+          # begin properties
           properties() { '
-          kernel.string=Kernel surya build sendiri
+          kernel.string=Shibuya-Surya
           do.devicecheck=1
           do.modules=0
-          do.systemless=0
+          do.systemless=1
           do.cleanup=1
           do.cleanuponabort=0
           device.name1=surya
-          device.name2=karna
-          '; }
+          supported.versions=11-17
+          '; } # end properties
 
-          BLOCK=/dev/block/bootdevice/by-name/boot;
-          IS_SLOT_DEVICE=0;
-          RAMDISK_COMPRESSION=auto;
-          PATCH_VBMETA_FLAG=auto;
+          ## AnyKernel file attributes
+          # set permissions / ownership for included ramdisk files
+          boot_attributes() {
+              set_perm_recursive 0 0 755 644 "$ramdisk/*";
+              set_perm_recursive 0 0 750 750 "$ramdisk/init*" "$ramdisk/sbin";
+          }
 
-          . tools/ak3-core.sh;
+          # begin build.prop loader
+          load_build_props() {
+              if [ ! -f "/system/build.prop" ] && [ ! -f "/system_root/system/build.prop" ]; then
+                  mount /system 2>/dev/null || mount /system_root 2>/dev/null
+              fi
 
-          split_boot;
+              if [ -f "/system/build.prop" ]; then
+                  SYSTEM_BUILD_PROP="/system/build.prop"
+              elif [ -f "/system_root/system/build.prop" ]; then
+                  SYSTEM_BUILD_PROP="/system_root/system/build.prop"
+              fi
 
-          # bootargs legacy, mengikuti versi Android ROM
-          VER=""
-          for P in /system/build.prop /system_root/system/build.prop; do
-            if [ -z "$VER" ] && [ -f "$P" ]; then VER=$(file_getprop "$P" ro.build.version.release); fi
-          done
-          VER=${VER%%.*}
-          if [ -n "$VER" ]; then
-            EBPF=0; TS=0
-            if [ "$VER" -lt 15 ]; then EBPF=1; fi
-            if [ "$VER" -lt 13 ]; then TS=1; fi
-            patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=$EBPF
-            patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=$TS
-          else
-            ui_print "Versi Android tidak terbaca, bootargs tidak diubah"
+              if [ -n "$SYSTEM_BUILD_PROP" ]; then
+                  PROP_MIUI=$(file_getprop "$SYSTEM_BUILD_PROP" ro.miui.ui.version.code)
+                  if [ -z "$ANDROID_VERSION" ]; then
+                      ANDROID_VERSION=$(file_getprop "$SYSTEM_BUILD_PROP" ro.build.version.release)
+                  fi
+              fi
+              ANDROID_VERSION=${ANDROID_VERSION%%.*}
+          } # end build.prop loader
+
+          # begin legacy bootargs patch
+          patch_legacy_bootargs() {
+              ui_print " "
+
+              if [ -n "$PROP_MIUI" ]; then
+                  ui_print "MIUI $PROP_MIUI detected, defaulting to legacy bootargs"
+                  patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=1
+                  patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=1
+                  return
+              fi
+
+              if [ -z "$ANDROID_VERSION" ]; then
+                  ui_print "Android version not detected, bootargs unchanged"
+                  return
+              fi
+
+              if [ "$ANDROID_VERSION" -lt 15 ]; then
+                  ui_print "Enabling legacy eBPF bootarg..."
+                  patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=1
+              else
+                  ui_print "Disabling legacy eBPF bootarg..."
+                  patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=0
+              fi
+
+              if [ "$ANDROID_VERSION" -lt 13 ]; then
+                  ui_print "Enabling legacy timestamp bootarg..."
+                  patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=1
+              else
+                  ui_print "Disabling legacy timestamp bootarg..."
+                  patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=0
+              fi
+          } # end legacy bootargs patch
+
+          # Android version strings
+          if [ -f "$AKHOME/android_ver" ]; then
+              ANDROID_VERSION=$(cat "$AKHOME/android_ver")
           fi
 
-          flash_boot;
-          flash_generic dtbo;
+          # shell variables
+          block="/dev/block/bootdevice/by-name/boot";
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          ## AnyKernel methods (DO NOT CHANGE)
+          # import patching functions/variables - see for reference
+          . tools/ak3-core.sh;
+
+          # Apply Image & dts
+          [ -f kernels/dtb.img ] && mv kernels/dtb.img dtb.img
+          [ -f kernels/dtbo.img ] && mv kernels/dtbo.img dtbo.img
+          mv kernels/Image.gz Image.gz;
+
+          ## AnyKernel install
+          dump_boot;
+          load_build_props;
+          patch_legacy_bootargs;
+          # MIUI tetap memakai dtb/dtbo miliknya sendiri
+          if [ -n "$PROP_MIUI" ]; then
+              ui_print "MIUI: keeping ROM dtb/dtbo"
+              rm -f dtb.img dtbo.img
+          fi
+          write_boot;
+          ## end install
           EOF
+          cat > ak3/banner <<'BANNER'
+             _____ _        _
+            (      /      ` \ ___  ,   . ,    .    ___
+             `--.  |,---. | |/   \ |   | |    `   /   `
+                |  |'   ` | |    ` |   | |    |  |    |
+           \___.'  /    | / `___,' `._/|  `---|. `.__/|
+                                          \___/
+           
+          Build By : @XWanOff1
+          BANNER
           sed -i "s|^kernel.string=.*|kernel.string=$FULL|" ak3/anykernel.sh
 
       - name: Upload hasil
