@@ -1,4 +1,4 @@
-name: Test Build 1
+name: Test Build 2
 
 on:
   workflow_dispatch:
@@ -190,7 +190,7 @@ jobs:
             SUSFS_TAG="-SUSFS"
           fi
           if grep -qE '^CONFIG_KSU=[ym]' out/.config; then TAG=KSU; else TAG=NoKSU; fi
-          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG$SUSFS_TAG"
+          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG$SUSFS_TAG-$(git rev-parse --short=8 HEAD)"
           echo "Nama kernel: $FULL"
           echo "FULL=$FULL" >> "$GITHUB_ENV"
           make -j"$(nproc)" $ARGS KERNELRELEASE="4.14.357-$FULL"
