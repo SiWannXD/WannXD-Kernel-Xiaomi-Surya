@@ -83,8 +83,13 @@ jobs:
             make $ARGS olddefconfig
             grep -q '^CONFIG_KSU=y' out/.config || { echo "KernelSU gagal diaktifkan"; exit 1; }
           fi
-          echo "Status NoMount di config:"
-          grep -i nomount out/.config || echo "(tidak ada opsi NoMount di .config)"
+          if [ "${{ inputs.nomount }}" = "true" ]; then
+            scripts/config --file out/.config --enable NOMOUNT
+            make $ARGS olddefconfig
+            echo "Status NoMount di config:"
+            grep -i nomount out/.config || true
+            grep -q '^CONFIG_NOMOUNT=y' out/.config || { echo "NoMount gagal diaktifkan"; exit 1; }
+          fi
           if grep -qE '^CONFIG_KSU=[ym]' out/.config; then TAG=KSU; else TAG=NoKSU; fi
           FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG"
           echo "Nama kernel: $FULL"
@@ -93,88 +98,127 @@ jobs:
 
       - name: Siapkan paket flash (AnyKernel3)
         run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          git clone --depth=1 -b spotato https://github.com/Michikoextv2/AK3-Surya.git ak3
+          mkdir -p ak3/kernels
+          rm -f ak3/kernels/Image* ak3/kernels/dtb.img ak3/kernels/dtbo.img
           BOOT=kernel/out/arch/arm64/boot
           ls -lh $BOOT
-          cp "$BOOT/Image.gz" ak3/
+          cp "$BOOT/Image.gz" ak3/kernels/
           if [ -f "$BOOT/dtb.img" ] && [ -f "$BOOT/dtbo.img" ]; then
-            cp "$BOOT/dtb.img" "$BOOT/dtbo.img" ak3/
+            cp "$BOOT/dtb.img" "$BOOT/dtbo.img" ak3/kernels/
             echo "dtb dan dtbo ikut dipaket"
           else
             echo "dtb/dtbo tidak lengkap, hanya kernel yang dipaket"
           fi
           cat > ak3/anykernel.sh <<'EOF'
-          ### AnyKernel3
+          # AnyKernel3 Ramdisk Mod Script
+          # osm0sis @ xda-developers
+
+          ## AnyKernel setup
+          # begin properties
           properties() { '
-          kernel.string=Kernel surya build sendiri
+          kernel.string=Shibuya-Surya
           do.devicecheck=1
           do.modules=0
-          do.systemless=0
+          do.systemless=1
           do.cleanup=1
           do.cleanuponabort=0
           device.name1=surya
-          '; }
+          supported.versions=11-17
+          '; } # end properties
 
-          BLOCK=/dev/block/bootdevice/by-name/boot;
-          IS_SLOT_DEVICE=0;
-          RAMDISK_COMPRESSION=auto;
-          PATCH_VBMETA_FLAG=auto;
+          ## AnyKernel file attributes
+          # set permissions / ownership for included ramdisk files
+          boot_attributes() {
+              set_perm_recursive 0 0 755 644 "$ramdisk/*";
+              set_perm_recursive 0 0 750 750 "$ramdisk/init*" "$ramdisk/sbin";
+          }
 
+          # begin build.prop loader
+          load_build_props() {
+              if [ ! -f "/system/build.prop" ] && [ ! -f "/system_root/system/build.prop" ]; then
+                  mount /system 2>/dev/null || mount /system_root 2>/dev/null
+              fi
+
+              if [ -f "/system/build.prop" ]; then
+                  SYSTEM_BUILD_PROP="/system/build.prop"
+              elif [ -f "/system_root/system/build.prop" ]; then
+                  SYSTEM_BUILD_PROP="/system_root/system/build.prop"
+              fi
+
+              if [ -n "$SYSTEM_BUILD_PROP" ]; then
+                  PROP_MIUI=$(file_getprop "$SYSTEM_BUILD_PROP" ro.miui.ui.version.code)
+                  if [ -z "$ANDROID_VERSION" ]; then
+                      ANDROID_VERSION=$(file_getprop "$SYSTEM_BUILD_PROP" ro.build.version.release)
+                  fi
+              fi
+              ANDROID_VERSION=${ANDROID_VERSION%%.*}
+          } # end build.prop loader
+
+          # begin legacy bootargs patch
+          patch_legacy_bootargs() {
+              ui_print " "
+
+              if [ -n "$PROP_MIUI" ]; then
+                  ui_print "MIUI $PROP_MIUI detected, defaulting to legacy bootargs"
+                  patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=1
+                  patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=1
+                  return
+              fi
+
+              if [ -z "$ANDROID_VERSION" ]; then
+                  ui_print "Android version not detected, bootargs unchanged"
+                  return
+              fi
+
+              if [ "$ANDROID_VERSION" -lt 15 ]; then
+                  ui_print "Enabling legacy eBPF bootarg..."
+                  patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=1
+              else
+                  ui_print "Disabling legacy eBPF bootarg..."
+                  patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=0
+              fi
+
+              if [ "$ANDROID_VERSION" -lt 13 ]; then
+                  ui_print "Enabling legacy timestamp bootarg..."
+                  patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=1
+              else
+                  ui_print "Disabling legacy timestamp bootarg..."
+                  patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=0
+              fi
+          } # end legacy bootargs patch
+
+          # Android version strings
+          if [ -f "$AKHOME/android_ver" ]; then
+              ANDROID_VERSION=$(cat "$AKHOME/android_ver")
+          fi
+
+          # shell variables
+          block="/dev/block/bootdevice/by-name/boot";
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          ## AnyKernel methods (DO NOT CHANGE)
+          # import patching functions/variables - see for reference
           . tools/ak3-core.sh;
 
-          split_boot;
+          # Apply Image & dts
+          [ -f kernels/dtb.img ] && mv kernels/dtb.img dtb.img
+          [ -f kernels/dtbo.img ] && mv kernels/dtbo.img dtbo.img
+          mv kernels/Image.gz Image.gz;
 
-          # bootargs legacy, mengikuti versi Android ROM
-          if [ ! -f /system/build.prop ] && [ ! -f /system_root/system/build.prop ]; then
-            mount /system 2>/dev/null || mount /system_root 2>/dev/null
+          ## AnyKernel install
+          dump_boot;
+          load_build_props;
+          patch_legacy_bootargs;
+          # MIUI tetap memakai dtb/dtbo miliknya sendiri
+          if [ -n "$PROP_MIUI" ]; then
+              ui_print "MIUI: keeping ROM dtb/dtbo"
+              rm -f dtb.img dtbo.img
           fi
-          PROP=""
-          for P in /system/build.prop /system_root/system/build.prop; do
-            if [ -z "$PROP" ] && [ -f "$P" ]; then PROP="$P"; fi
-          done
-          VER=""; MIUI=""
-          if [ -n "$PROP" ]; then
-            VER=$(file_getprop "$PROP" ro.build.version.release)
-            MIUI=$(file_getprop "$PROP" ro.miui.ui.version.code)
-            if [ -z "$MIUI" ]; then MIUI=$(file_getprop "$PROP" ro.mi.os.version.code); fi
-          fi
-          VER=${VER%%.*}
-
-          ui_print " "
-          if [ -n "$VER" ]; then
-            EBPF=0; TS=0
-            if [ "$VER" -lt 15 ] || [ -n "$MIUI" ]; then EBPF=1; fi
-            if [ "$VER" -lt 13 ] || [ -n "$MIUI" ]; then TS=1; fi
-            ui_print "Android $VER terdeteksi"
-            if [ "$EBPF" = 1 ]; then ui_print "Enabling legacy eBPF bootarg..."; else ui_print "Disabling legacy eBPF bootarg..."; fi
-            patch_cmdline init.is_legacy_ebpf init.is_legacy_ebpf=$EBPF
-            if [ "$TS" = 1 ]; then ui_print "Enabling legacy timestamp bootarg..."; else ui_print "Disabling legacy timestamp bootarg..."; fi
-            patch_cmdline init.is_legacy_timestamp init.is_legacy_timestamp=$TS
-          else
-            ui_print "Versi Android tidak terbaca, bootargs tidak diubah"
-          fi
-
-          # dtb/dtbo: ROM MIUI/HyperOS tetap memakai miliknya sendiri
-          ui_print " "
-          if [ -z "$VER" ] || [ -n "$MIUI" ]; then
-            if [ -n "$MIUI" ]; then
-              ui_print "ROM MIUI/HyperOS terdeteksi"
-            else
-              ui_print "Jenis ROM tidak diketahui"
-            fi
-            ui_print "Memakai dtb/dtbo bawaan ROM"
-            rm -f dtb.img dtbo.img
-          else
-            ui_print "ROM AOSP terdeteksi"
-            ui_print "Memakai dtb/dtbo dari kernel"
-          fi
-
-          ui_print "Memasang boot..."
-          flash_boot;
-          if [ -f dtbo.img ]; then
-            ui_print "Memasang dtbo..."
-            flash_generic dtbo;
-          fi
+          write_boot;
+          ## end install
           EOF
           cat > ak3/banner <<'BANNER'
              ______   _ __
