@@ -1,4 +1,4 @@
-name: Build Kernel Surya
+name: Test Build 1
 
 on:
   workflow_dispatch:
