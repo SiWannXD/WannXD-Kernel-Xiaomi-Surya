@@ -15,6 +15,10 @@ on:
         description: "Pasang NoMount"
         type: boolean
         default: true
+      susfs:
+        description: "Pasang SUSFS (hanya varian KSU, eksperimen)"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -63,6 +67,14 @@ jobs:
           curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/nomount-setup.sh "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh"
           bash /tmp/nomount-setup.sh master
 
+      - name: Pasang SUSFS
+        if: ${{ inputs.susfs && matrix.variant == 'KSU' }}
+        run: |
+          git clone --depth=1 https://github.com/XiaoMoDian/Susfs_and_Nomount-patch /tmp/susfs-patch
+          git -C /tmp/susfs-patch log -1 --format='Commit patch: %H'
+          bash /tmp/susfs-patch/apply.sh --root "$PWD/kernel" --no-nomount --check
+          bash /tmp/susfs-patch/apply.sh --root "$PWD/kernel" --no-nomount
+
       - name: Compile
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
@@ -90,8 +102,16 @@ jobs:
             grep -i nomount out/.config || true
             grep -q '^CONFIG_NOMOUNT=y' out/.config || { echo "NoMount gagal diaktifkan"; exit 1; }
           fi
+          SUSFS_TAG=""
+          if [ "${{ inputs.susfs }}" = "true" ] && [ "${{ matrix.variant }}" = "KSU" ]; then
+            scripts/config --file out/.config --enable KSU_SUSFS
+            make $ARGS olddefconfig
+            grep -i susfs out/.config || true
+            grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "SUSFS gagal diaktifkan"; exit 1; }
+            SUSFS_TAG="-SUSFS"
+          fi
           if grep -qE '^CONFIG_KSU=[ym]' out/.config; then TAG=KSU; else TAG=NoKSU; fi
-          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG"
+          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG$SUSFS_TAG"
           echo "Nama kernel: $FULL"
           echo "FULL=$FULL" >> "$GITHUB_ENV"
           make -j"$(nproc)" $ARGS KERNELRELEASE="4.14.357-$FULL"
