@@ -1,4 +1,4 @@
-name: Build Kernel Surya
+name: Build Kernel Suryaa
 
 on:
   workflow_dispatch:
@@ -11,18 +11,22 @@ on:
         description: "Nama kernel (tanpa spasi)"
         required: true
         default: "Shibuya-Surya"
-      nomount:
-        description: "Pasang NoMount"
-        type: boolean
-        default: true
-      susfs:
-        description: "Pasang SUSFS (hanya varian KSU, eksperimen)"
-        type: boolean
-        default: false
+      compiler:
+        description: "Compiler"
+        type: choice
+        options: [neutron, zyc, aosp]
+        default: neutron
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # Kunci versi: ganti nama branch dengan hash commit (40 karakter)
+      KSU_REF: main
+      NOMOUNT_REF: master
+      AK3_REF: spotato
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
     name: Build ${{ matrix.variant }}
     strategy:
       fail-fast: false
@@ -32,19 +36,47 @@ jobs:
       - name: Pasang alat build
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev clang lld llvm python-is-python3 cpio device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev clang lld llvm python-is-python3 ccache cpio device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-      - name: Pasang AOSP Clang r614150
+      - name: Catat versi yang dipakai
         run: |
-          mkdir -p "$HOME/aosp-clang"
-          curl -fSL --retry 3 -o clang.tar.gz "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz"
-          tar -xf clang.tar.gz -C "$HOME/aosp-clang"
-          rm clang.tar.gz
-          "$HOME/aosp-clang/bin/clang" --version
-          echo "$HOME/aosp-clang/bin" >> "$GITHUB_PATH"
+          pin() {
+            HASH=$(git ls-remote "https://github.com/$2" "refs/heads/${!1}" | cut -f1)
+            HASH=${HASH:-${!1}}
+            echo "$1=$HASH" | tee -a "$GITHUB_ENV" "$GITHUB_STEP_SUMMARY"
+          }
+          pin KSU_REF MasMasBertelur/KernelSU
+          pin NOMOUNT_REF maxsteeel/nomount
+          pin AK3_REF Michikoextv2/AK3-Surya
+
+      - name: Pasang Clang
+        env:
+          COMPILER: ${{ inputs.compiler }}
+        run: |
+          DIR="$HOME/clang"
+          mkdir -p "$DIR"
+          case "$COMPILER" in
+            neutron)
+              # 10032024 = Clang 19, lebih aman buat 4.14 daripada rilis terbaru
+              TAG=10032024
+              URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/$TAG/neutron-clang-$TAG.tar.zst" ;;
+            zyc)
+              URL=$(curl -fsSL --retry 3 https://raw.githubusercontent.com/ZyCromerZ/Clang/main/Clang-16-link.txt | tr -d '[:space:]') ;;
+            aosp)
+              URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz" ;;
+          esac
+          echo "Download: $URL"
+          curl -fSL --retry 3 -o clang.tar "$URL"
+          case "$URL" in
+            *.zst) tar -I zstd -xf clang.tar -C "$DIR" ;;
+            *) tar -xf clang.tar -C "$DIR" ;;
+          esac
+          rm clang.tar
+          "$DIR/bin/clang" --version
+          echo "$DIR/bin" >> "$GITHUB_PATH"
 
       - name: Ambil source kernel
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: SiWannXD/android_kernel_xiaomi-msm-4.14
           ref: lineage-24.0
@@ -57,23 +89,108 @@ jobs:
         if: ${{ matrix.variant == 'KSU' }}
         run: |
           cd kernel
-          curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/ksu-setup.sh "https://raw.githubusercontent.com/MasMasBertelur/KernelSU/refs/heads/main/kernel/setup.sh"
-          bash /tmp/ksu-setup.sh main
+          curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/ksu-setup.sh "https://raw.githubusercontent.com/MasMasBertelur/KernelSU/$KSU_REF/kernel/setup.sh"
+          bash /tmp/ksu-setup.sh "$KSU_REF"
 
       - name: Pasang NoMount
-        if: ${{ inputs.nomount }}
         run: |
           cd kernel
-          curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/nomount-setup.sh "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh"
-          bash /tmp/nomount-setup.sh master
+          curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/nomount-setup.sh "https://raw.githubusercontent.com/maxsteeel/nomount/$NOMOUNT_REF/kernel/setup.sh"
+          bash /tmp/nomount-setup.sh "$NOMOUNT_REF"
 
       - name: Pasang SUSFS
-        if: ${{ inputs.susfs && matrix.variant == 'KSU' }}
+        if: ${{ matrix.variant == 'KSU' }}
         run: |
-          git clone --depth=1 https://github.com/XiaoMoDian/Susfs_and_Nomount-patch /tmp/susfs-patch
-          git -C /tmp/susfs-patch log -1 --format='Commit patch: %H'
-          bash /tmp/susfs-patch/apply.sh --root "$PWD/kernel" --no-nomount --check
-          bash /tmp/susfs-patch/apply.sh --root "$PWD/kernel" --no-nomount
+          # commit patch dikunci, karena tambalan di bawah cocok dengan versi ini
+          git init -q /tmp/susfs-patch
+          git -C /tmp/susfs-patch fetch -q --depth=1 https://github.com/XiaoMoDian/Susfs_and_Nomount-patch e0f338db2117561633792ab63d57cd9f96bcb164
+          git -C /tmp/susfs-patch checkout -q FETCH_HEAD
+          cat > /tmp/fix-susfs.py <<'PY'
+          import os
+
+          def edit(path, old, new):
+              s = open(path).read()
+              if s.count(old) != 1:
+                  raise SystemExit(f"Titik tambal tidak cocok di {path}: {old!r}")
+              open(path, "w").write(s.replace(old, new))
+
+          p = "fs/stat.c"
+          edit(p, "\tstruct inode *inode = d_backing_inode(path->dentry);\n",
+          """\tstruct inode *inode = d_backing_inode(path->dentry);
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tu32 sus_result_mask = 0;
+          #endif
+          """)
+          edit(p, "\tquery_flags &= KSTAT_QUERY_FLAGS;\n\n\t/* allow the fs",
+          """\tquery_flags &= KSTAT_QUERY_FLAGS;
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tif (susfs_is_current_app_uid()) {
+          \t\tbool is_fuse = false;
+          \t\tif (susfs_is_inode_sus_kstat(inode, &is_fuse))
+          \t\t\tsus_result_mask = is_fuse ? STATX_SUS_KSTAT_FUSE : STATX_SUS_KSTAT;
+          \t}
+          #endif
+
+          \t/* allow the fs""")
+          edit(p, """\tif (inode->i_op->getattr)
+          \t\treturn inode->i_op->getattr(path, stat, request_mask,
+          \t\t\t\t\t    query_flags);
+
+          \tgeneric_fillattr(inode, stat);
+          """, """\tif (inode->i_op->getattr)
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \t{
+          \t\tint err = inode->i_op->getattr(path, stat, request_mask,
+          \t\t\t\t\t    query_flags);
+          \t\tif (!err && sus_result_mask)
+          \t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, sus_result_mask);
+          \t\treturn err;
+          \t}
+          #else
+          \t\treturn inode->i_op->getattr(path, stat, request_mask,
+          \t\t\t\t\t    query_flags);
+          #endif
+
+          \tgeneric_fillattr(inode, stat);
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tif (sus_result_mask)
+          \t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, sus_result_mask);
+          #endif
+          """)
+
+          p = "kernel/sys.c"
+          edit(p, "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n",
+          """#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+          extern struct static_key_false susfs_is_uname_spoof_buffer_set;
+          extern void susfs_spoof_uname(struct new_utsname *tmp);
+          #endif
+          SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+          """)
+          # spoof dipasang sebelum pemalsuan versi untuk eBPF, supaya eBPF tidak tertimpa
+          edit(p, """\tmemcpy(&tmp, utsname(), sizeof(tmp));
+          \tif (!is_legacy_ebpf) {""", """\tmemcpy(&tmp, utsname(), sizeof(tmp));
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+          \tif (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
+          \t\tsusfs_spoof_uname(&tmp);
+          #endif
+          \tif (!is_legacy_ebpf) {""")
+
+          for f in ("fs/stat.c.rej", "kernel/sys.c.rej"):
+              if os.path.exists(f):
+                  os.remove(f)
+          PY
+          cd kernel
+          patch -p1 --forward -F3 --no-backup-if-mismatch < /tmp/susfs-patch/4.14/kernel-4.14.patch || true
+          python3 /tmp/fix-susfs.py
+          SISA=$(find . -name '*.rej')
+          if [ -n "$SISA" ]; then echo "Masih bentrok:"; echo "$SISA"; exit 1; fi
+
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: .ccache
+          key: ccache-${{ inputs.compiler }}-${{ matrix.variant }}-${{ github.run_id }}
+          restore-keys: ccache-${{ inputs.compiler }}-${{ matrix.variant }}-
 
       - name: Compile
         env:
@@ -88,37 +205,47 @@ jobs:
             (cd arch/arm64/configs && find . -name '*surya*' | sed 's|^\./||')
             exit 1
           fi
-          ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
-          make $ARGS "$DEFCONFIG"
+          # ZSTD: pastikan lib/zstd/common ikut di-build
+          sed -i 's/obj-$(CONFIG_ZSTD_COMMON)/obj-$(CONFIG_ZSTD_DECOMPRESS)/' lib/zstd/Makefile
+          ARGS=(O=out ARCH=arm64 "CC=ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-)
+          make "${ARGS[@]}" "$DEFCONFIG"
+          # zRAM: tambah LZ4 dan ZSTD, jadikan LZ4 bawaan
+          scripts/config --file out/.config --enable ZRAM_BACKEND_LZ4 --enable ZRAM_BACKEND_ZSTD --disable ZRAM_DEF_COMP_LZO --enable ZRAM_DEF_COMP_LZ4
+          make "${ARGS[@]}" olddefconfig
+          grep -E '^CONFIG_ZRAM_(BACKEND|DEF_COMP)' out/.config
+          grep -q '^CONFIG_ZRAM_DEF_COMP_LZ4=y' out/.config || { echo "LZ4 zRAM gagal diaktifkan"; exit 1; }
           if [ "${{ matrix.variant }}" = "KSU" ]; then
             scripts/config --file out/.config --enable KSU
-            make $ARGS olddefconfig
+            make "${ARGS[@]}" olddefconfig
             grep -q '^CONFIG_KSU=y' out/.config || { echo "KernelSU gagal diaktifkan"; exit 1; }
           fi
-          if [ "${{ inputs.nomount }}" = "true" ]; then
-            scripts/config --file out/.config --enable NOMOUNT
-            make $ARGS olddefconfig
-            echo "Status NoMount di config:"
-            grep -i nomount out/.config || true
-            grep -q '^CONFIG_NOMOUNT=y' out/.config || { echo "NoMount gagal diaktifkan"; exit 1; }
-          fi
+          scripts/config --file out/.config --enable NOMOUNT
+          make "${ARGS[@]}" olddefconfig
+          echo "Status NoMount di config:"
+          grep -i nomount out/.config || true
+          grep -q '^CONFIG_NOMOUNT=y' out/.config || { echo "NoMount gagal diaktifkan"; exit 1; }
           SUSFS_TAG=""
-          if [ "${{ inputs.susfs }}" = "true" ] && [ "${{ matrix.variant }}" = "KSU" ]; then
+          if [ "${{ matrix.variant }}" = "KSU" ]; then
             scripts/config --file out/.config --enable KSU_SUSFS
-            make $ARGS olddefconfig
+            make "${ARGS[@]}" olddefconfig
             grep -i susfs out/.config || true
             grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "SUSFS gagal diaktifkan"; exit 1; }
             SUSFS_TAG="-SUSFS"
           fi
           if grep -qE '^CONFIG_KSU=[ym]' out/.config; then TAG=KSU; else TAG=NoKSU; fi
-          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG$SUSFS_TAG"
+          FULL="$NAMA-$(TZ=Asia/Jakarta date +%Y%m%d)-$TAG$SUSFS_TAG-${{ inputs.compiler }}-$(git rev-parse --short=8 HEAD)"
           echo "Nama kernel: $FULL"
           echo "FULL=$FULL" >> "$GITHUB_ENV"
-          make -j"$(nproc)" $ARGS KERNELRELEASE="4.14.357-$FULL"
+          ccache -M 2G && ccache -z
+          make -j"$(nproc)" "${ARGS[@]}" KERNELRELEASE="4.14.357-$FULL"
+          ccache -s
 
       - name: Siapkan paket flash (AnyKernel3)
         run: |
-          git clone --depth=1 -b spotato https://github.com/Michikoextv2/AK3-Surya.git ak3
+          git init -q ak3
+          git -C ak3 fetch -q --depth=1 https://github.com/Michikoextv2/AK3-Surya.git "$AK3_REF"
+          git -C ak3 checkout -q FETCH_HEAD
+          rm -rf ak3/.git
           mkdir -p ak3/kernels
           rm -f ak3/kernels/Image* ak3/kernels/dtb.img ak3/kernels/dtbo.img
           BOOT=kernel/out/arch/arm64/boot
@@ -241,16 +368,46 @@ jobs:
           ## end install
           EOF
           cat > ak3/banner <<'BANNER'
-             ______   _ __
-            / __/ /  (_) /  __ ____ _____ _
-           _\ \/ _ \/ / _ \/ // / // / _ `/
-          /___/_//_/_/_.__/\_,_/\_, /\_,_/
-                               /___/
+             _____ _        _
+            (      /      ` \ ___  ,   . ,    .    ___
+             `--.  |,---. | |/   \ |   | |    `   /   `
+                |  |'   ` | |    ` |   | |    |  |    |
+           \___.'  /    | / `___,' `._/|  `---|. `.__/|
+                                          \___/
+           
+          Build By : @XWanOff1
           BANNER
           sed -i "s|^kernel.string=.*|kernel.string=$FULL|" ak3/anykernel.sh
 
       - name: Upload hasil
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ env.FULL }}
           path: ak3/
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Ambil hasil build
+        uses: actions/download-artifact@v7
+        with:
+          path: hasil
+
+      - name: Buat Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NAMA: ${{ inputs.nama }}
+        run: |
+          cd hasil
+          for d in */; do
+            d="${d%/}"
+            (cd "$d" && zip -qr9 "../$d.zip" .)
+          done
+          gh release create "$NAMA-${{ github.run_number }}" ./*.zip \
+            --target "$GITHUB_SHA" \
+            --title "$NAMA #${{ github.run_number }}" \
+            --notes "Compiler: ${{ inputs.compiler }}"
