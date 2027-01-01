@@ -19,7 +19,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # Kunci versi: ganti nama branch dengan hash commit (40 karakter)
       KSU_REF: main
@@ -36,7 +36,7 @@ jobs:
       - name: Pasang alat build
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev clang lld llvm python-is-python3 ccache cpio device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev clang lld llvm python-is-python3 ccache cpio device-tree-compiler libxml2 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
       - name: Catat versi yang dipakai
         run: |
