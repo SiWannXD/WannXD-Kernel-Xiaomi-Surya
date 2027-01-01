@@ -1,4 +1,4 @@
-name: Test Build 2
+name: Build Kernel Surya
 
 on:
   workflow_dispatch:
@@ -11,6 +11,14 @@ on:
         description: "Nama kernel (tanpa spasi)"
         required: true
         default: "Shibuya-Surya"
+      nomount:
+        description: "Pasang NoMount"
+        type: boolean
+        default: true
+      susfs:
+        description: "Pasang SUSFS (hanya varian KSU, eksperimen)"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -53,14 +61,14 @@ jobs:
           bash /tmp/ksu-setup.sh main
 
       - name: Pasang NoMount
-        if: ${{ matrix.variant == 'KSU' }}
+        if: ${{ inputs.nomount }}
         run: |
           cd kernel
           curl -fLSs --retry 8 --retry-delay 15 --retry-all-errors -o /tmp/nomount-setup.sh "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh"
           bash /tmp/nomount-setup.sh master
 
       - name: Pasang SUSFS
-        if: ${{ matrix.variant == 'KSU' }}
+        if: ${{ inputs.susfs && matrix.variant == 'KSU' }}
         run: |
           # commit patch dikunci, karena tambalan di bawah cocok dengan versi ini
           git init -q /tmp/susfs-patch
@@ -161,14 +169,28 @@ jobs:
           fi
           ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           make $ARGS "$DEFCONFIG"
-          SUSFS_TAG=""
+          # zRAM: tambah LZ4 dan ZSTD, jadikan LZ4 bawaan
+          scripts/config --file out/.config --enable ZRAM_BACKEND_LZ4 --enable ZRAM_BACKEND_ZSTD --disable ZRAM_DEF_COMP_LZO --enable ZRAM_DEF_COMP_LZ4
+          make $ARGS olddefconfig
+          grep -E '^CONFIG_ZRAM_(BACKEND|DEF_COMP)' out/.config
+          grep -q '^CONFIG_ZRAM_DEF_COMP_LZ4=y' out/.config || { echo "LZ4 zRAM gagal diaktifkan"; exit 1; }
           if [ "${{ matrix.variant }}" = "KSU" ]; then
             scripts/config --file out/.config --enable KSU
-            scripts/config --file out/.config --enable NOMOUNT
-            scripts/config --file out/.config --enable KSU_SUSFS
             make $ARGS olddefconfig
             grep -q '^CONFIG_KSU=y' out/.config || { echo "KernelSU gagal diaktifkan"; exit 1; }
+          fi
+          if [ "${{ inputs.nomount }}" = "true" ]; then
+            scripts/config --file out/.config --enable NOMOUNT
+            make $ARGS olddefconfig
+            echo "Status NoMount di config:"
+            grep -i nomount out/.config || true
             grep -q '^CONFIG_NOMOUNT=y' out/.config || { echo "NoMount gagal diaktifkan"; exit 1; }
+          fi
+          SUSFS_TAG=""
+          if [ "${{ inputs.susfs }}" = "true" ] && [ "${{ matrix.variant }}" = "KSU" ]; then
+            scripts/config --file out/.config --enable KSU_SUSFS
+            make $ARGS olddefconfig
+            grep -i susfs out/.config || true
             grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "SUSFS gagal diaktifkan"; exit 1; }
             SUSFS_TAG="-SUSFS"
           fi
