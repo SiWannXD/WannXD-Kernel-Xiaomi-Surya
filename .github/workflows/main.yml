@@ -1,4 +1,4 @@
-name: Build Kernel Surya
+name: Build Kernel Suryaa
 
 on:
   workflow_dispatch:
