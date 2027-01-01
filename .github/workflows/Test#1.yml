@@ -1,4 +1,4 @@
-name: Test Build 2
+name: Build Kernel Surya
 
 on:
   workflow_dispatch:
@@ -169,6 +169,11 @@ jobs:
           fi
           ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           make $ARGS "$DEFCONFIG"
+          # zRAM: tambah LZ4 dan ZSTD, jadikan LZ4 bawaan
+          scripts/config --file out/.config --enable ZRAM_BACKEND_LZ4 --enable ZRAM_BACKEND_ZSTD --disable ZRAM_DEF_COMP_LZO --enable ZRAM_DEF_COMP_LZ4
+          make $ARGS olddefconfig
+          grep -E '^CONFIG_ZRAM_(BACKEND|DEF_COMP)' out/.config
+          grep -q '^CONFIG_ZRAM_DEF_COMP_LZ4=y' out/.config || { echo "LZ4 zRAM gagal diaktifkan"; exit 1; }
           if [ "${{ matrix.variant }}" = "KSU" ]; then
             scripts/config --file out/.config --enable KSU
             make $ARGS olddefconfig
