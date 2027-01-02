@@ -16,6 +16,10 @@ on:
         type: choice
         options: [neutron, zyc, aosp]
         default: neutron
+      release:
+        description: "Upload ke Releases? (kalau tidak dicentang: artifact saja)"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -238,7 +242,7 @@ jobs:
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
           NAMA: ${{ inputs.nama }}
-          KBUILD_BUILD_USER: @XWanOff1
+          KBUILD_BUILD_USER: "@XWanOff1"
           KBUILD_BUILD_HOST: github
         run: |
           cd kernel
@@ -429,6 +433,7 @@ jobs:
           path: ak3/
 
   release:
+    if: ${{ inputs.release }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
